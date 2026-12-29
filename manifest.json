@@ -1876,17 +1876,6 @@
       "version": "0.1"
     },
     {
-      "description": "Adds a command which opens the log as editable text",
-      "id": "logtext",
-      "extra": {
-        "author": "deejayy",
-        "license": "MIT"
-      },
-      "mod_version": "3",
-      "path": "plugins/logtext.lua",
-      "version": "0.1"
-    },
-    {
       "description": "Generates Lorem Ipsum placeholder dummy text",
       "id": "lorem",
       "mod_version": "3",
