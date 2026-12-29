@@ -975,7 +975,7 @@
       "tags": [
         "language"
       ],
-      "version": "0.1"
+      "version": "0.5.6"
     },
     {
       "description": "Syntax for [FreeFEM++](http://freefem.org) programming language",
@@ -2236,7 +2236,7 @@
       },
       "mod_version": "3",
       "path": "plugins/reopen_closed.lua",
-      "version": "0.1"
+      "version": "0.5.6"
     },
     {
       "description": "Keep a list of recently closed tabs, and restore the tab in order on ctrl+shift+t.",
