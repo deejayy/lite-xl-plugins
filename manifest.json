@@ -966,6 +966,10 @@
     {
       "description": "Syntax for [Dockerfile](https://docs.docker.com/reference/dockerfile/)",
       "id": "language_dockerfile",
+      "extra": {
+        "author": "deejayy",
+        "license": "MIT"
+      },
       "mod_version": "3",
       "path": "plugins/language_dockerfile.lua",
       "tags": [
@@ -1874,6 +1878,10 @@
     {
       "description": "Adds a command which opens the log as editable text",
       "id": "logtext",
+      "extra": {
+        "author": "deejayy",
+        "license": "MIT"
+      },
       "mod_version": "3",
       "path": "plugins/logtext.lua",
       "version": "0.1"
@@ -2233,6 +2241,10 @@
     {
       "description": "Reopen closed files one by one, most recent first, with a persistent history for each project",
       "id": "reopen_closed",
+      "extra": {
+        "author": "deejayy",
+        "license": "MIT"
+      },
       "mod_version": "3",
       "path": "plugins/reopen_closed.lua",
       "version": "0.1"
