@@ -22,8 +22,14 @@ config.plugins.plugin_manager = common.merge({
   show_libraries = false,
   -- Seconds before the repositories are fetched again.
   cache_ttl = 24 * 60 * 60,
+  -- Seconds before fetching is tried again automatically after it failed.
+  retry_delay = 60 * 60,
+  -- Seconds lpm may stay silent before it is considered stuck and killed.
+  timeout = 30,
   -- Where the plugin listing is cached.
   cache_file = USERDIR .. PATHSEP .. "plugin_manager_cache.json",
+  -- Where the filters of the plugin view are remembered.
+  state_file = USERDIR .. PATHSEP .. "plugin_manager_state.json",
   -- Restarts the plugin manager on changes.
   restart_on_change = true,
   -- Path to a folder where lpm stores configuration files
@@ -73,13 +79,14 @@ function Promise:__index(idx) return rawget(self, idx) or Promise[idx] end
 function Promise.new(result) return setmetatable({ result = result, success = nil, _done = { }, _fail = { } }, Promise) end
 function Promise:done(done) if self.success == true then done(self.result) else table.insert(self._done, done) end return self end
 function Promise:fail(fail) if self.success == false then fail(self.result) else table.insert(self._fail, fail) end return self end
-function Promise:resolve(result) self.result = result self.success = true for i,v in ipairs(self._done) do v(result) end return self end
-function Promise:reject(result) self.result = result self.success = false for i,v in ipairs(self._fail) do v(result) end return self end
+function Promise:resolve(result) self.result = result self.success = true for i,v in ipairs(self._done) do core.try(v, result) end return self end
+function Promise:reject(result) self.result = result self.success = false for i,v in ipairs(self._fail) do core.try(v, result) end return self end
 function Promise:forward(promise) self:done(function(data) promise:resolve(data) end) self:fail(function(data) promise:reject(data) end) return self end
 
 local function join(joiner, t) local s = "" for i,v in ipairs(t) do if i > 1 then s = s .. joiner end s = s .. v end return s end
 
 local running_processes = {}
+local polling = false
 local default_arguments = {
   "--mod-version=" .. (rawget(_G, "MOD_VERSION") or MOD_VERSION_STRING), -- #workaround hack for new system.
   "--datadir=" .. DATADIR,
@@ -89,14 +96,87 @@ local default_arguments = {
 if config.plugins.plugin_manager.ssl_certs then table.insert(default_arguments, "--ssl-certs") table.insert(default_arguments, config.plugins.plugin_manager.ssl_certs) end
 if config.plugins.plugin_manager.force then table.insert(default_arguments, "--force") end
 
-local function extract_progress(chunk)
-  local newline = chunk:find("\n")
-  if not newline then return nil, chunk end
-  if #chunk == newline then
-    if chunk:find("^{\"progress\"") then return chunk, "" end
-    return nil, chunk
+local function consume_progress(process)
+  while true do
+    local line, rest = process.output:match('^({"progress"[^\n]*)\n(.*)$')
+    if not line then return end
+    process.output = rest
+    if process.progress then
+      local ok, data = pcall(json.decode, line)
+      if ok then core.try(process.progress, data.progress) end
+    end
   end
-  return chunk:sub(1, newline - 1), chunk:sub(newline + 1)
+end
+
+-- lpm reports errors as JSON, but a crash or a broken binary may print anything
+local function error_message(output, code)
+  local ok, data = pcall(json.decode, output)
+  if ok and type(data) == "table" and data.error then return tostring(data.error) end
+  output = output:match("^%s*(.-)%s*$")
+  return output ~= "" and output or ("lpm exited with code " .. tostring(code))
+end
+
+-- Returns whether the process is finished, whether it succeeded, its output or
+-- error message, and whether anything was read.
+local function poll(process)
+  local received, closed = false, false
+  for _, stream in ipairs({ "stdout", "stderr" }) do
+    while true do
+      local chunk = process.proc["read_" .. stream](process.proc, 2048)
+      if not chunk or #chunk == 0 then
+        if stream == "stdout" then closed = not chunk end
+        break
+      end
+      received = true
+      if config.plugins.plugin_manager.debug then io.stdout:write(chunk) io.stdout:flush() end
+      if stream == "stdout" then
+        process.output = process.output .. chunk
+        consume_progress(process)
+      else
+        process.errors = process.errors .. chunk
+      end
+    end
+  end
+  if received then process.last_output = system.get_time() end
+
+  local code = closed and process.proc:returncode()
+  if code == 0 then return true, true, process.output, received end
+  if code then return true, false, error_message(process.errors, code), received end
+  if system.get_time() - process.last_output > config.plugins.plugin_manager.timeout then
+    pcall(process.proc.kill, process.proc)
+    return true, false, "lpm did not respond for " .. config.plugins.plugin_manager.timeout .. " seconds", received
+  end
+  return false, nil, nil, received
+end
+
+local function fail_command(promise, command_line, message)
+  core.error("%s", "error running " .. command_line .. ": " .. message)
+  promise:reject(message)
+end
+
+local function poll_processes()
+  while #running_processes > 0 do
+    local has_output = false
+    local i = 1
+    while i <= #running_processes do
+      local process = running_processes[i]
+      local ok, finished, success, value, received = pcall(poll, process)
+      if not ok then finished, success, value = true, false, tostring(finished) end
+      has_output = has_output or received
+      if finished then
+        table.remove(running_processes, i)
+        if success then
+          process.promise:resolve(value)
+        else
+          fail_command(process.promise, process.command_line, value)
+        end
+      else
+        i = i + 1
+      end
+    end
+    coroutine.yield(has_output and 0.001 or 0.05)
+  end
+  polling = false
 end
 
 local function resolve_path(path)
@@ -115,59 +195,21 @@ local function run(cmd, options)
   if options.cachedir or config.plugins.plugin_manager.cachedir then table.insert(cmd, "--cachedir=" .. resolve_path(options.cachedir or config.plugins.plugin_manager.cachedir)) end
   table.insert(cmd, "--userdir=" .. resolve_path(options.userdir or config.plugins.plugin_manager.userdir or USERDIR))
   for i,v in ipairs(default_arguments) do table.insert(cmd, v) end
-  local proc = process.start(cmd)
   if config.plugins.plugin_manager.debug then for i, v in ipairs(cmd) do io.stdout:write((i > 1 and " " or "") .. v) end io.stdout:write("\n") io.stdout:flush() end
   local promise = Promise.new()
-  table.insert(running_processes, { proc, promise, "" })
-  if #running_processes == 1 then
-    core.add_thread(function()
-      while #running_processes > 0 do
-        local still_running_processes = {}
-        local has_chunk = false
-        local i = 1
-        while i < #running_processes + 1 do
-          local v = running_processes[i]
-          local still_running = true
-          local progress_line
-          while true do
-            local chunk = v[1]:read_stdout(2048)
-            if config.plugins.plugin_manager.debug and chunk ~= nil then io.stdout:write(chunk) io.stdout:flush() end
-            if chunk and #chunk == 0 then break end
-            if chunk ~= nil and #chunk > 0 then
-              v[3] = v[3] .. chunk
-              progress_line, v[3] = extract_progress(v[3])
-              if options.progress and progress_line then
-                progress_line = json.decode(progress_line)
-                options.progress(progress_line.progress)
-              end
-              has_chunk = true
-            else
-              still_running = false
-              if v[1]:returncode() == 0 then
-                progress_line, v[3] = extract_progress(v[3])
-                v[2]:resolve(v[3])
-              else
-                local err = v[1]:read_stderr(2048)
-                core.error("error running " .. join(" ", cmd) .. ": " .. (err or "?"))
-                progress_line, v[3] = extract_progress(v[3])
-                if err then
-                  v[2]:reject(json.decode(err).error)
-                else
-                  v[2]:reject(err)
-                end
-              end
-              break
-            end
-          end
-          if still_running then
-            table.insert(still_running_processes, v)
-          end
-          i = i + 1
-        end
-        running_processes = still_running_processes
-        coroutine.yield(has_chunk and 0.001 or 0.05)
-      end
-    end)
+  local command_line = join(" ", cmd)
+  local ok, proc, err = pcall(process.start, cmd)
+  if not ok or not proc then
+    fail_command(promise, command_line, tostring((not ok and proc) or err or "unable to start lpm"))
+    return promise
+  end
+  table.insert(running_processes, {
+    proc = proc, promise = promise, command_line = command_line, progress = options.progress,
+    output = "", errors = "", last_output = system.get_time()
+  })
+  if not polling then
+    polling = true
+    core.add_thread(poll_processes)
   end
   return promise
 end
@@ -192,6 +234,8 @@ function PluginManager:apply_listing(data)
   self.plugins = catalog.build(self.addons)
   self.repositories = data.repositories and json.decode(data.repositories)["repositories"]
   self.last_refresh = data.updated
+  self.fetch_failed = data.fetch_failed
+  self.fetch_error = data.fetch_error
   self.fingerprint = data.fingerprint
   core.redraw = true
 end
@@ -199,10 +243,13 @@ end
 -- Keeps the listing, but forces it to be read again from lpm the next time.
 function PluginManager:invalidate(updated)
   self.fingerprint = nil
+  if updated then self.fetch_failed, self.fetch_error = nil, nil end
   local data = read_cache()
   if data then
     data.fingerprint = nil
-    data.updated = updated or data.updated
+    if updated then
+      data.updated, data.fetch_failed, data.fetch_error = updated, nil, nil
+    end
     cache.save(config.plugins.plugin_manager.cache_file, data)
   end
 end
@@ -221,39 +268,64 @@ function PluginManager:refresh(options)
   local function finish()
     if self.refreshing == current then self.refreshing = nil end
   end
+  local data = read_cache()
   local function fail(err)
     finish()
+    -- an outdated listing is better than none
+    if not self.plugins and data then pcall(self.apply_listing, self, data) end
     prom:reject(err)
   end
 
-  local function list(updated)
-    run({ "list" }, options):done(function(addons)
-      run({ "repo", "list" }, options):done(function(repositories)
-        local data = {
+  local updated = data and data.updated
+  local fetch_failed = data and data.fetch_failed
+  local fetch_error = data and data.fetch_error
+
+  -- Unless `online`, lpm is kept from downloading anything while listing.
+  local function list(online)
+    local flags = not online and "--no-network" or nil
+    -- it can't do without a repository which was never downloaded
+    local list_failed = online and fail or function() list(true) end
+
+    run({ "list", flags }, options):done(function(addons)
+      run({ "repo", "list", flags }, options):done(function(repositories)
+        local listing = {
           key = cache_key(),
           updated = updated,
+          fetch_failed = fetch_failed,
+          fetch_error = fetch_error,
           fingerprint = fingerprint(),
           addons = addons,
           repositories = repositories
         }
-        local ok, err = pcall(self.apply_listing, self, data)
+        local ok, err = pcall(self.apply_listing, self, listing)
         if not ok then
           core.error("Unable to read the plugin listing: %s", err)
           return fail(err)
         end
-        cache.save(config.plugins.plugin_manager.cache_file, data)
+        cache.save(config.plugins.plugin_manager.cache_file, listing)
         finish()
         prom:resolve(self.addons)
-      end):fail(fail)
-    end):fail(fail)
+      end):fail(list_failed)
+    end):fail(list_failed)
   end
 
-  local data = read_cache()
-  local updated = data and data.updated
   if options.force then
-    run({ "update" }, options):done(function() list(os.time()) end):fail(function() list(updated) end)
+    run({ "update" }, options):done(function()
+      updated, fetch_failed, fetch_error = os.time(), nil, nil
+      self.fetch_failed, self.fetch_error = nil, nil
+      list(true)
+    end):fail(function(err)
+      fetch_failed, fetch_error = os.time(), err
+      self.fetch_failed, self.fetch_error = fetch_failed, fetch_error
+      -- remember it even if listing fails as well
+      if data then
+        data.fetch_failed, data.fetch_error = fetch_failed, fetch_error
+        cache.save(config.plugins.plugin_manager.cache_file, data)
+      end
+      list(false)
+    end)
   else
-    list(updated)
+    list(false)
   end
   return prom
 end
@@ -263,20 +335,25 @@ end
 function PluginManager:load(options)
   options = options or {}
   local current = fingerprint()
-  local function expired(updated)
-    return not updated or os.time() - updated >= config.plugins.plugin_manager.cache_ttl
+  local function fetch_due(updated, failed)
+    local settings = config.plugins.plugin_manager
+    if failed and os.time() - failed < settings.retry_delay then return false end
+    return not updated or os.time() - updated >= settings.cache_ttl
   end
 
-  if self.addons and self.fingerprint == current and not expired(self.last_refresh) then
+  if self.addons and self.fingerprint == current and not fetch_due(self.last_refresh, self.fetch_failed) then
     return Promise.new():resolve(self.addons)
   end
   local data = read_cache()
-  if data and not expired(data.updated) and data.fingerprint == current then
-    if pcall(self.apply_listing, self, data) then
+  local due = not data or fetch_due(data.updated, data.fetch_failed)
+  if data then
+    if not due and data.fingerprint == current and pcall(self.apply_listing, self, data) then
       return Promise.new():resolve(self.addons)
     end
+    -- there is something to show while lpm runs
+    if not self.plugins then pcall(self.apply_listing, self, data) end
   end
-  return self:refresh(common.merge(options, { force = not data or expired(data.updated) }))
+  return self:refresh(common.merge(options, { force = due }))
 end
 
 
@@ -330,13 +407,25 @@ function PluginManager:reinstall(addon, options) return run_stateful_plugin_comm
 function PluginManager:uninstall(addon, options) return run_stateful_plugin_command(self, "uninstall", { addon.id }, options) end
 function PluginManager:unstub(addon, options)
   local promise = Promise.new()
-  if addon.path and system.get_file_info(addon.path) then
+  local function available() return addon.path and system.get_file_info(addon.path) end
+  local function fail(message)
+    core.error("%s", message)
+    promise:reject(message)
+  end
+  if available() then
     promise:resolve(addon)
   else
     run({ "unstub", addon.id }, options):done(function(result)
-      local unstubbed_addon = json.decode(result).addons[1]
-      for k,v in pairs(unstubbed_addon) do addon[k] = v end
-      promise:resolve(addon)
+      -- lpm succeeds even if it could not reach the addon's repository
+      local ok, unstubbed_addon = pcall(function() return json.decode(result).addons[1] end)
+      if ok and unstubbed_addon then
+        for k,v in pairs(unstubbed_addon) do addon[k] = v end
+      end
+      if available() then
+        promise:resolve(addon)
+      else
+        fail("Unable to fetch the source of " .. addon.id)
+      end
     end):fail(function(arg) promise:reject(arg) end)
   end
   return promise
@@ -609,8 +698,12 @@ command.add(nil, {
               core.log("Successfully installed plugin " .. addon.id .. ".")
             end)
           end)
-        end):fail(function()
-          core.error("Unknown plugin " .. name .. ".")
+        end):fail(function(err)
+          if err then
+            core.error("%s", "Unable to list plugins: " .. err)
+          else
+            core.error("%s", "Unknown plugin " .. name .. ".")
+          end
         end)
       end,
       suggest = function(text)
@@ -636,8 +729,12 @@ command.add(nil, {
               core.log("Successfully uninstalled plugin " .. addon.id .. ".")
             end)
           end)
-        end):fail(function()
-          core.error("Unknown plugin " .. name .. ".")
+        end):fail(function(err)
+          if err then
+            core.error("%s", "Unable to list plugins: " .. err)
+          else
+            core.error("%s", "Unknown plugin " .. name .. ".")
+          end
         end)
       end,
       suggest = function(text)
@@ -677,7 +774,13 @@ command.add(nil, {
       end
     )
   end,
-  ["plugin-manager:refresh"] = function() PluginManager:refresh({ progress = PluginManager.view.progress_callback, force = true }):done(function() core.log("Successfully refreshed plugin listing.") end) end,
+  ["plugin-manager:refresh"] = function() PluginManager:refresh({ progress = PluginManager.view.progress_callback, force = true }):done(function()
+    if PluginManager.fetch_error then
+      core.error("%s", "Listed plugins, but the repositories could not be fetched: " .. PluginManager.fetch_error)
+    else
+      core.log("Successfully refreshed plugin listing.")
+    end
+  end) end,
   ["plugin-manager:upgrade"] = function() PluginManager:upgrade({ progress = PluginManager.view.progress_callback }):done(function() core.log("Successfully upgraded installed plugins.") end) end,
   ["plugin-manager:purge"] = function() PluginManager:purge({ progress = PluginManager.view.progress_callback }):done(function() core.log("Successfully purged lpm directory.") end) end,
   ["plugin-manager:show"] = function()

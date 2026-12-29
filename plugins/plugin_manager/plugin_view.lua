@@ -6,6 +6,7 @@ local config = require "core.config"
 local command = require "core.command"
 local json = require "libraries.json"
 local View = require "core.view"
+local cache = require "plugins.plugin_manager.cache"
 local keymap = require "core.keymap"
 local RootView = require "core.rootview"
 local ContextMenu = require "core.contextmenu"
@@ -23,6 +24,8 @@ end
 local plugin_view = nil
 PluginView.menu = ContextMenu()
 
+local FILTERS = { "filter_text", "filter_type", "filter_status" }
+
 function PluginView:new()
   PluginView.super.new(self)
   self.scrollable = true
@@ -33,9 +36,9 @@ function PluginView:new()
   self.selected_plugin = nil
   self.selected_plugin_idx = nil
   self.initialized = false
-  self.filter_text = nil
-  self.filter_type = nil
-  self.filter_status = nil
+  self.pending = 0
+  self.error = nil
+  self:load_filters()
   self.plugin_manager = require "plugins.plugin_manager"
   self.sort = { asc = true, column = 1 }
   self.progress_callback = function(progress)
@@ -45,6 +48,21 @@ function PluginView:new()
   self:refresh()
   plugin_view = self
 end
+
+function PluginView:load_filters()
+  local state = cache.load(config.plugins.plugin_manager.state_file) or {}
+  for _, field in ipairs(FILTERS) do
+    self[field] = type(state[field]) == "string" and state[field] or nil
+  end
+end
+
+
+function PluginView:save_filters()
+  local state = {}
+  for _, field in ipairs(FILTERS) do state[field] = self[field] end
+  cache.save(config.plugins.plugin_manager.state_file, state)
+end
+
 
 local function get_status_text(plugin)
   return plugin.differs and (plugin.status .. ", differs") or plugin.status
@@ -179,20 +197,33 @@ function PluginView:rebuild()
 end
 
 
+-- Shows the view as busy until the promise settles, whichever way it does.
+function PluginView:track(promise, keep_listing)
+  self.pending = self.pending + 1
+  self.loading = true
+  self.error = nil
+  local function finish(err)
+    self.pending = self.pending - 1
+    self.loading = self.pending > 0
+    if not self.loading then self.progress = nil end
+    self.initialized = true
+    if err then self.error = tostring(err) end
+    if not keep_listing then self:rebuild() end
+    core.redraw = true
+  end
+  promise:done(function() finish() end):fail(function(err) finish(err or "unknown error") end)
+  return promise
+end
+
+
 -- With `force`, the repositories are fetched again, otherwise the cache is used
 -- while it is valid.
 function PluginView:refresh(force)
-  self.loading = true
-  local function complete()
-    self.loading = false
-    self:rebuild()
-  end
   local options = { progress = self.progress_callback, force = force }
-  local promise = force and self.plugin_manager:refresh(options) or self.plugin_manager:load(options)
-  return promise:done(complete):fail(function()
-    complete()
-    self.initialized = true
-  end)
+  local promise = self:track(force and self.plugin_manager:refresh(options) or self.plugin_manager:load(options))
+  -- show what is already known while lpm runs
+  self:rebuild()
+  return promise
 end
 
 
@@ -244,7 +275,7 @@ end
 
 local function draw_loading_bar(x, y, width, height, percent)
   renderer.draw_rect(x, y, width, height, style.line_highlight)
-  renderer.draw_rect(x, y, width * percent, height, style.caret)
+  renderer.draw_rect(x, y, width * (percent or 0), height, style.caret)
 end
 
 function PluginView:draw_loading_screen(label, percent)
@@ -264,22 +295,45 @@ function PluginView:draw()
   local th = style.font:get_height()
   local lh = th + style.padding.y
 
+  local error_color = style.error or style.warn
+  if not self.widths and self.error and not self.loading then
+    common.draw_text(style.font, error_color, "Unable to list plugins: " .. self.error:match("[^\n]*"), "center", self.position.x, self.position.y, self.size.x, self.size.y)
+    common.draw_text(style.font, style.dim, "Press ctrl+r to retry, see the log for details", "center", self.position.x, self.position.y + lh, self.size.x, self.size.y)
+    return
+  end
+
   if not self.initialized or not self.widths then
     return self:draw_loading_screen(self.progress and self.progress.label, self.progress and self.progress.percent)
   end
 
   local header_x, header_y = self.position.x + style.padding.x, self.position.y
   local sorted_plugins = self:get_sorted_plugins()
-  local parts = {
-    string.format("%d of %d shown", #sorted_plugins, #(self.plugin_manager.plugins or {})),
-    "type: " .. (self.filter_type or "all") .. " (ctrl+t)",
-    "status: " .. (self.filter_status or "all") .. " (ctrl+s)",
-  }
-  if self.filter_text and self.filter_text ~= "" then
-    table.insert(parts, string.format("name: %q", self.filter_text))
+  local color = style.dim
+  -- pairs of text and color, so that the filters which are set stand out
+  local summary = {}
+  local function add(text, text_color)
+    table.insert(summary, { text, text_color or color })
   end
-  table.insert(parts, "catalog " .. format_age(self.plugin_manager.last_refresh) .. " (ctrl+r)")
-  common.draw_text(style.font, style.dim, join("  |  ", parts), "left", header_x, header_y, self.size.x, lh)
+  local problem = self.error or (self.plugin_manager.fetch_error and ("could not fetch repositories: " .. self.plugin_manager.fetch_error))
+  if problem then
+    color = error_color
+    add("Error: " .. problem:match("[^\n]*") .. "  (ctrl+r to retry)  |  ")
+  end
+  add(string.format("%d of %d shown  |  type: ", #sorted_plugins, #(self.plugin_manager.plugins or {})))
+  add(self.filter_type or "all", self.filter_type and style.caret)
+  add(" (ctrl+t)  |  status: ")
+  add(self.filter_status or "all", self.filter_status and style.caret)
+  add(" (ctrl+s)")
+  if self.filter_text and self.filter_text ~= "" then
+    add("  |  name: ")
+    add(string.format("%q", self.filter_text), style.caret)
+  end
+  add("  |  catalog " .. format_age(self.plugin_manager.last_refresh) .. " (ctrl+r)")
+  if self.loading then add("  |  refreshing...") end
+  local summary_x = header_x
+  for _, part in ipairs(summary) do
+    summary_x = common.draw_text(style.font, part[2], part[1], "left", summary_x, header_y, self.size.x, lh)
+  end
   header_y = header_y + lh
 
   if not self.widths then return end
@@ -331,13 +385,7 @@ end
 
 -- Runs an action of the manager, and shows the new state once it is done.
 function PluginView:run_action(action, addon)
-  self.loading = true
-  local function complete()
-    self.loading = false
-    self:rebuild()
-  end
-  return self.plugin_manager[action](self.plugin_manager, addon, { progress = self.progress_callback })
-    :done(complete):fail(complete)
+  return self:track(self.plugin_manager[action](self.plugin_manager, addon, { progress = self.progress_callback }))
 end
 
 function PluginView:install(plugin)
@@ -354,13 +402,7 @@ end
 
 
 function PluginView:unstub(plugin)
-  self.loading = true
-  local promise = self.plugin_manager:unstub(plugin.entry, { progress = self.progress_callback })
-  return promise:done(function()
-    self.loading = false
-  end):fail(function()
-    self.loading = false
-  end)
+  return self:track(self.plugin_manager:unstub(plugin.entry, { progress = self.progress_callback }), true)
 end
 
 function PluginView:reinstall(plugin)
@@ -369,12 +411,7 @@ end
 
 
 function PluginView:upgrade()
-  self.loading = true
-  local function complete()
-    self.loading = false
-    self:rebuild()
-  end
-  return self.plugin_manager:upgrade({ progress = self.progress_callback }):done(complete):fail(complete)
+  return self:track(self.plugin_manager:upgrade({ progress = self.progress_callback }))
 end
 
 local function choose_filter(label, field, values)
@@ -398,6 +435,7 @@ local function choose_filter(label, field, values)
       plugin_view[field] = value ~= "all" and value ~= "" and value or nil
       plugin_view.scroll.to.y = 0
       plugin_view:rebuild()
+      plugin_view:save_filters()
     end,
     suggest = function(text)
       local suggestions = {}
@@ -441,6 +479,7 @@ command.add(PluginView, {
       submit = function(value)
         plugin_view.filter_text = nil
         plugin_view:rebuild()
+        plugin_view:save_filters()
         local plugins = plugin_view:get_sorted_plugins()
         for i,v in ipairs(plugins) do
           if v.id == value then
@@ -462,7 +501,12 @@ command.add(PluginView, {
       return {}
     end
     core.command_view:enter("Filter Plugins", {
-      submit = on_filter,
+      submit = function(value)
+        on_filter(value)
+        plugin_view:save_filters()
+      end,
+      -- the filter stays applied when leaving with escape
+      cancel = function() plugin_view:save_filters() end,
       suggest = on_filter,
       text = plugin_view.filter_text or "",
       select_text = true
@@ -481,6 +525,7 @@ command.add(PluginView, {
   ["plugin-manager:clear-filter"] = function()
     plugin_view.filter_text, plugin_view.filter_type, plugin_view.filter_status = nil, nil, nil
     plugin_view:rebuild()
+    plugin_view:save_filters()
   end,
   ["plugin-manager:scroll-page-up"] = function()
     plugin_view.scroll.to.y = math.max(plugin_view.scroll.y - plugin_view.size.y, 0)
@@ -495,7 +540,9 @@ command.add(PluginView, {
     plugin_view.scroll.to.y = plugin_view:get_scrollable_size()
   end,
   ["plugin-manager:refresh-all"] = function() -- Separate command from `refresh`, because we want to only have the keycombo be valid on the plugin view screen.
-    plugin_view:refresh(true):done(function() core.log("Successfully refreshed plugin listing.") end)
+    plugin_view:refresh(true):done(function()
+      if not plugin_view.plugin_manager.fetch_error then core.log("Successfully refreshed plugin listing.") end
+    end)
   end,
   ["plugin-manager:upgrade-all"] = function()
     plugin_view:upgrade():done(function() core.log("Successfully upgraded installed plugins.") end)

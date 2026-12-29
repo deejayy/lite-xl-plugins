@@ -42,7 +42,7 @@ end
 function cache.save(filename, data)
   local fp, err = io.open(filename, "wb")
   if not fp then
-    core.error("Unable to save the plugin listing cache: %s", err)
+    core.error("Unable to save %s: %s", filename, err)
     return
   end
   fp:write(json.encode(data))
