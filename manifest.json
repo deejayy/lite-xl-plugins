@@ -964,6 +964,16 @@
       "version": "0.1"
     },
     {
+      "description": "Syntax for [Dockerfile](https://docs.docker.com/reference/dockerfile/)",
+      "id": "language_dockerfile",
+      "mod_version": "3",
+      "path": "plugins/language_dockerfile.lua",
+      "tags": [
+        "language"
+      ],
+      "version": "0.1"
+    },
+    {
       "description": "Syntax for [FreeFEM++](http://freefem.org) programming language",
       "id": "language_edp",
       "mod_version": "3",
@@ -2212,6 +2222,13 @@
       "name": "Renamer",
       "remote": "https://github.com/Guldoman/lite-xl-renamer:49dfdcd8951b22f44515f0e9b70489e750b1c4a2",
       "version": "0.1.0"
+    },
+    {
+      "description": "Reopen closed files one by one, most recent first, with a persistent history for each project",
+      "id": "reopen_closed",
+      "mod_version": "3",
+      "path": "plugins/reopen_closed.lua",
+      "version": "0.1"
     },
     {
       "description": "Keep a list of recently closed tabs, and restore the tab in order on ctrl+shift+t.",
